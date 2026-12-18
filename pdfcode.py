@@ -146,11 +146,27 @@ if uploaded_pdf is not None and st.session_state.get("last_pdf_name") != uploade
 
     if extracted_units is not None:
         st.session_state["monthly_units"] = float(extracted_units)
-        st.success(f"Detected {extracted_units} kWh via {source}. Verify before generating.")
+        st.session_state["pdf_status_msg"] = (
+            "success",
+            f"Detected {extracted_units} kWh via {source}. Verify before generating.",
+        )
     elif source == "no_text":
-        st.warning("This PDF looks like a scanned image with no selectable text. Enter kWh manually.")
+        st.session_state["pdf_status_msg"] = (
+            "warning",
+            "This PDF looks like a scanned image with no selectable text. Enter kWh manually.",
+        )
     else:
-        st.warning("Could not detect kWh automatically. Enter kWh manually.")
+        st.session_state["pdf_status_msg"] = (
+            "warning",
+            "Could not detect kWh automatically. Enter kWh manually.",
+        )
+
+if "pdf_status_msg" in st.session_state:
+    level, msg = st.session_state["pdf_status_msg"]
+    if level == "success":
+        st.success(msg)
+    else:
+        st.warning(msg)
 
 units = st.number_input(
     "Monthly Electricity Units (kWh)",
@@ -166,12 +182,14 @@ roof = st.number_input(
 if st.button("Generate Solar Design"):
     if units <= 0:
         st.error("Please enter or upload a valid monthly electricity usage greater than 0 kWh.")
+        st.session_state.pop("solar_result", None)
     else:
-        result = solar_sizing(units, roof)
+        st.session_state["solar_result"] = solar_sizing(units, roof)
 
-        st.subheader("Recommended System")
-        for key, value in result.items():
-            st.write(f"**{key}:** {value}")
+if "solar_result" in st.session_state:
+    st.subheader("Recommended System")
+    for key, value in st.session_state["solar_result"].items():
+        st.write(f"**{key}:** {value}")
 
 with st.expander("Optional Site Map (Folium)"):
     lat = st.number_input("Latitude", value=33.6844, format="%.4f")
