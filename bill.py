@@ -1,8 +1,11 @@
+import base64
+import io
 import json
 import math
 import os
 import re
 from pathlib import Path
+from PIL import Image
 import streamlit as st
 import folium
 from streamlit_folium import st_folium
@@ -11,6 +14,7 @@ from groq import Groq
 
 REQUIREMENTS_FILE = Path("requirements.txt")
 DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+DEFAULT_GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"
 
 SCALAR_BILL_FIELDS = (
     "latest_bill_amount",
@@ -109,18 +113,14 @@ def parse_latest_bill_amount_with_regex(text: str) -> float | None:
     """Extract payable / latest bill amount across common utility & DISCO layouts."""
     cleaned = re.sub(r"(?<=\d),(?=\d)", "", text)
     patterns = [
-        # DISCO / utility due-date payable labels (handles same-line or next-line table values)
         r"(?:payable\s+within\s+due\s+date|within\s+due\s+date|amount\s+payable\s+within\s+due\s+date|current\s+bill|total\s+payable|payable\s+amount|net\s+payable|bill\s+amount|amount\s+due|invoice\s+total|grand\s+total)[\s:=-]*(?:pkr|rs\.?|rupees|usd|\$)?\s*[\r\n]*\s*(\d+(?:\.\d+)?)",
-        # Currency before figure near bill/payable keywords
         r"(?:pkr|rs\.?|usd|\$)\s*(\d+(?:\.\d+)?)\s*(?:payable|due|total|bill)",
-        # Reverse table order: amount followed by payable/due label
         r"\b(\d+(?:\.\d+)?)\s*(?:pkr|rs\.?)?\s*(?:payable\s+within\s+due\s+date|total\s+payable|amount\s+due)",
     ]
     amount = _search_float(patterns, cleaned)
     if amount is not None:
         return amount
 
-    # Line-by-line scan for lines mentioning payable/bill/due with a realistic currency value
     for line in cleaned.splitlines():
         if re.search(r"\b(?:payable|due|bill|invoice|rs\.?|pkr)\b", line, flags=re.IGNORECASE):
             if re.search(r"\b(?:kwh|units|tariff|meter\s+no|ref\s+no|account)\b", line, flags=re.IGNORECASE) and not re.search(
@@ -163,6 +163,39 @@ def _normalize_monthly_dict(raw_monthly) -> dict[str, float]:
             if norm_key and num is not None:
                 result[norm_key] = round(num, 2)
     return result
+
+
+def _parse_json_bill_payload(raw_text: str) -> tuple[dict, str | None]:
+    fenced = re.sub(
+        r"^```(?:json)?\s*|\s*```$", "", (raw_text or "").strip(), flags=re.IGNORECASE | re.DOTALL
+    )
+    match = re.search(r"\{.*\}", fenced, flags=re.DOTALL)
+    if not match:
+        return empty_bill_data(), "not_found"
+
+    payload = json.loads(match.group(0))
+    parsed = {
+        field: _to_positive_float(payload.get(field))
+        for field in SCALAR_BILL_FIELDS
+    }
+    parsed["monthly_consumption"] = _normalize_monthly_dict(
+        payload.get("monthly_consumption")
+    )
+    return parsed, None
+
+
+def _bill_extraction_prompt() -> str:
+    return (
+        "Extract electricity bill metrics and return ONLY valid JSON with these exact keys: "
+        "latest_bill_amount, monthly_consumption, annual_consumption, average_monthly_consumption. "
+        "latest_bill_amount must be the current/latest payable bill total (e.g. Payable Within Due Date, "
+        "Amount Payable, Current Bill, PKR/Rs. amount), NOT arrears-only if a total payable exists; "
+        "return a number without currency symbols or null. "
+        "annual_consumption and average_monthly_consumption must be numbers or null. "
+        "monthly_consumption MUST be an object mapping month names to kWh numbers, e.g. "
+        "{\"Jan\": 410.0, \"Feb\": 390.0}. If only one billed month is shown, use its month name "
+        "or \"Current Month\". If peak and off-peak are separate for a month, sum them."
+    )
 
 
 def parse_monthly_dict_with_regex(text: str) -> dict[str, float]:
@@ -229,7 +262,7 @@ def parse_bill_metrics_with_regex(text: str) -> dict:
 def parse_bill_metrics_with_groq(
     text: str, model_name: str = DEFAULT_GROQ_MODEL
 ) -> tuple[dict, str | None]:
-    """Fallback using Groq to extract scalar fields and month-wise monthly_consumption."""
+    """Fallback using Groq text model to extract scalar fields and month-wise monthly_consumption."""
     api_key = get_groq_api_key()
     if not api_key:
         return empty_bill_data(), "missing_key"
@@ -240,43 +273,69 @@ def parse_bill_metrics_with_groq(
             model=model_name,
             temperature=0,
             messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "Extract electricity bill metrics from the text and return ONLY valid JSON "
-                        "with these exact keys: "
-                        "latest_bill_amount, monthly_consumption, annual_consumption, average_monthly_consumption. "
-                        "latest_bill_amount must be the current/latest payable bill total (e.g. Payable Within Due Date, "
-                        "Amount Payable, Current Bill, PKR/Rs. amount), NOT arrears-only if a total payable exists; "
-                        "return a number without currency symbols or null. "
-                        "annual_consumption and average_monthly_consumption must be numbers or null. "
-                        "monthly_consumption MUST be an object mapping month names to kWh numbers, e.g. "
-                        "{\"Jan\": 410.0, \"Feb\": 390.0}. If only one billed month is shown, use its month name "
-                        "or \"Current Month\". If peak and off-peak are separate for a month, sum them."
-                    ),
-                },
+                {"role": "system", "content": _bill_extraction_prompt()},
                 {"role": "user", "content": text[:12000]},
             ],
         )
-        raw = (response.choices[0].message.content or "").strip()
-        fenced = re.sub(
-            r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE | re.DOTALL
-        )
-        match = re.search(r"\{.*\}", fenced, flags=re.DOTALL)
-        if not match:
-            return empty_bill_data(), "not_found"
-
-        payload = json.loads(match.group(0))
-        parsed = {
-            field: _to_positive_float(payload.get(field))
-            for field in SCALAR_BILL_FIELDS
-        }
-        parsed["monthly_consumption"] = _normalize_monthly_dict(
-            payload.get("monthly_consumption")
-        )
-        return parsed, None
+        return _parse_json_bill_payload(response.choices[0].message.content or "")
     except Exception as exc:
         return empty_bill_data(), f"error:{exc}"
+
+
+def parse_bill_metrics_from_image_with_groq(
+    uploaded_file, vision_model: str = DEFAULT_GROQ_VISION_MODEL
+) -> tuple[dict, dict[str, str], str]:
+    """Extract bill metrics directly from a JPG/JPEG/PNG bill image using Groq Vision."""
+    api_key = get_groq_api_key()
+    if not api_key:
+        return empty_bill_data(), {}, "missing_key"
+
+    try:
+        uploaded_file.seek(0)
+        image = Image.open(uploaded_file).convert("RGB")
+        buffer = io.BytesIO()
+        image.save(buffer, format="JPEG", quality=92)
+        b64_image = base64.b64encode(buffer.getvalue()).decode("utf-8")
+
+        client = Groq(api_key=api_key)
+        response = client.chat.completions.create(
+            model=vision_model,
+            temperature=0,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": _bill_extraction_prompt()},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/jpeg;base64,{b64_image}"},
+                        },
+                    ],
+                }
+            ],
+        )
+        parsed, reason = _parse_json_bill_payload(response.choices[0].message.content or "")
+        if reason:
+            return parsed, {}, reason
+
+        sources: dict[str, str] = {
+            k: "groq_vision" for k in SCALAR_BILL_FIELDS if parsed.get(k) is not None
+        }
+        if parsed["monthly_consumption"]:
+            sources["monthly_consumption"] = "groq_vision"
+
+        before_scalars = {k: parsed.get(k) for k in SCALAR_BILL_FIELDS}
+        combined = reconcile_bill_metrics(parsed)
+        for field in SCALAR_BILL_FIELDS:
+            if before_scalars.get(field) is None and combined.get(field) is not None:
+                sources[field] = "derived"
+
+        has_data = bool(combined.get("monthly_consumption")) or any(
+            combined.get(k) is not None for k in SCALAR_BILL_FIELDS
+        )
+        return combined, sources, ("groq_vision" if has_data else "not_found")
+    except Exception as exc:
+        return empty_bill_data(), {}, f"error:{exc}"
 
 
 def reconcile_bill_metrics(metrics: dict) -> dict:
@@ -329,7 +388,6 @@ def extract_bill_metrics_from_pdf(
             combined["monthly_consumption"] = groq_data["monthly_consumption"]
             sources["monthly_consumption"] = "groq"
 
-    # Secondary regex pass specifically for latest_bill_amount if still missing
     if combined.get("latest_bill_amount") is None:
         retry_amount = parse_latest_bill_amount_with_regex(text)
         if retry_amount is not None:
@@ -410,7 +468,7 @@ with st.sidebar:
     else:
         st.caption("Expected `requirements.txt` in repo root")
 
-    st.subheader("Optional Groq Fallback")
+    st.subheader("Optional Groq Fallback / Vision")
     if get_groq_api_key():
         st.caption("Groq API key detected.")
     groq_key_input = st.text_input(
@@ -419,30 +477,45 @@ with st.sidebar:
     if groq_key_input:
         st.session_state["groq_api_key"] = groq_key_input
     groq_model = st.selectbox(
-        "Groq Model",
+        "Groq Text Model (for PDF)",
         options=["openai/gpt-oss-120b", "openai/gpt-oss-20b"],
+        index=0,
+    )
+    vision_model = st.selectbox(
+        "Groq Vision Model (for JPG/PNG)",
+        options=["meta-llama/llama-4-scout-17b-16e-instruct"],
         index=0,
     )
     use_groq = st.checkbox("Use Groq if regex misses fields", value=True)
 
-uploaded_pdf = st.file_uploader(
-    "Upload Electricity Bill (PDF)",
-    type=["pdf"],
+uploaded_file = st.file_uploader(
+    "Upload Electricity Bill (PDF, JPG, JPEG, or PNG)",
+    type=["pdf", "jpg", "jpeg", "png"],
     help="Extracts latest_bill_amount, annual_consumption, average_monthly_consumption, and month-wise monthly_consumption.",
 )
 
-if uploaded_pdf is not None:
-    pdf_key = f"{uploaded_pdf.name}:{uploaded_pdf.size}:{use_groq}:{groq_model}"
-    if st.session_state.get("last_pdf_key") != pdf_key:
-        extracted_text = extract_pdf_text(uploaded_pdf)
-        st.session_state["last_pdf_text"] = extracted_text
-        st.session_state["last_pdf_key"] = pdf_key
+if uploaded_file is not None:
+    ext = Path(uploaded_file.name).suffix.lower()
+    is_image = ext in {".jpg", ".jpeg", ".png"}
+    file_key = f"{uploaded_file.name}:{uploaded_file.size}:{use_groq}:{groq_model}:{vision_model}"
 
-        metrics, sources, status = extract_bill_metrics_from_pdf(
-            uploaded_pdf,
-            use_groq_fallback=use_groq,
-            groq_model=groq_model,
-        )
+    if st.session_state.get("last_pdf_key") != file_key:
+        st.session_state["last_pdf_key"] = file_key
+
+        if is_image:
+            st.session_state["last_pdf_text"] = ""
+            metrics, sources, status = parse_bill_metrics_from_image_with_groq(
+                uploaded_file, vision_model=vision_model
+            )
+        else:
+            extracted_text = extract_pdf_text(uploaded_file)
+            st.session_state["last_pdf_text"] = extracted_text
+            metrics, sources, status = extract_bill_metrics_from_pdf(
+                uploaded_file,
+                use_groq_fallback=use_groq,
+                groq_model=groq_model,
+            )
+
         st.session_state["bill_sources"] = sources
 
         for field in SCALAR_BILL_FIELDS:
@@ -455,25 +528,25 @@ if uploaded_pdf is not None:
                 {"Month": m, "kWh": float(kwh)} for m, kwh in monthly_dict.items()
             ]
 
-        if status in ("regex", "groq"):
+        if status in ("regex", "groq", "groq_vision"):
             st.session_state["pdf_status_msg"] = (
                 "success",
-                f"Extracted {len(monthly_dict)} month(s) in monthly_consumption (primary: {status}).",
+                f"Extracted {len(monthly_dict)} month(s) in monthly_consumption (source: {status}).",
             )
         elif status == "no_text":
             st.session_state["pdf_status_msg"] = (
                 "warning",
-                "This PDF has no selectable text (likely a scanned image). Enter values manually.",
+                "This PDF has no selectable text (likely a scanned image). Upload a JPG/PNG or enter values manually.",
             )
         elif status == "missing_key":
             st.session_state["pdf_status_msg"] = (
                 "warning",
-                "Regex missed fields and no GROQ_API_KEY was found. Add it in Secrets/sidebar or enter values manually.",
+                "No GROQ_API_KEY was found. Add it in Secrets/sidebar to read images or fallback on PDFs.",
             )
         elif status.startswith("error:"):
             st.session_state["pdf_status_msg"] = (
                 "warning",
-                f"Groq fallback failed ({status}). Enter values manually.",
+                f"Extraction failed ({status}). Enter values manually.",
             )
         else:
             st.session_state["pdf_status_msg"] = (
@@ -481,8 +554,13 @@ if uploaded_pdf is not None:
                 "Could not detect bill metrics automatically. Enter values manually.",
             )
 
-    with st.expander("Debug Extracted PDF Text"):
-        st.text((st.session_state.get("last_pdf_text") or "")[:4000] or "[Empty text]")
+    if is_image:
+        with st.expander("Preview Uploaded Bill Image"):
+            uploaded_file.seek(0)
+            st.image(uploaded_file, use_container_width=True)
+    else:
+        with st.expander("Debug Extracted PDF Text"):
+            st.text((st.session_state.get("last_pdf_text") or "")[:4000] or "[Empty text]")
 
 if "pdf_status_msg" in st.session_state:
     level, msg = st.session_state["pdf_status_msg"]
