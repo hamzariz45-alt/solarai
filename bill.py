@@ -12,16 +12,49 @@ from groq import Groq
 REQUIREMENTS_FILE = Path("requirements.txt")
 DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
 
-BILL_FIELDS = (
+SCALAR_BILL_FIELDS = (
     "latest_bill_amount",
-    "monthly_consumption",
     "annual_consumption",
     "average_monthly_consumption",
 )
 
+MONTH_NAMES = (
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+)
 
-def empty_bill_data() -> dict[str, float | None]:
-    return {field: None for field in BILL_FIELDS}
+
+def _normalize_month_key(label: str) -> str:
+    cleaned = re.sub(r"\s+", " ", str(label or "").strip())
+    if not cleaned:
+        return ""
+    lower = cleaned.lower()
+    for m in MONTH_NAMES:
+        if lower.startswith(m.lower()):
+            rest = cleaned[len(m) :].strip(" -/")
+            # Keep year if present (e.g. "Jan 2026"), otherwise canonical short month
+            year_match = re.search(r"\b(20\d{2})\b", rest)
+            return f"{m} {year_match.group(1)}" if year_match else m
+    return cleaned.title()
+
+
+def empty_bill_data() -> dict:
+    return {
+        "latest_bill_amount": None,
+        "monthly_consumption": {},  # month -> kWh
+        "annual_consumption": None,
+        "average_monthly_consumption": None,
+    }
 
 
 def get_groq_api_key() -> str:
@@ -73,8 +106,62 @@ def _search_float(patterns: list[str], text: str) -> float | None:
     return None
 
 
-def parse_bill_metrics_with_regex(text: str) -> dict[str, float | None]:
-    """Try deterministic regex rules for bill amount and kWh consumption metrics."""
+def _normalize_monthly_dict(raw_monthly) -> dict[str, float]:
+    """Normalize dict or list input into {month_label: kwh}."""
+    result: dict[str, float] = {}
+    if isinstance(raw_monthly, dict):
+        for month_key, val in raw_monthly.items():
+            norm_key = _normalize_month_key(month_key)
+            num = _to_positive_float(val)
+            if norm_key and num is not None:
+                result[norm_key] = round(num, 2)
+    elif isinstance(raw_monthly, list):
+        for item in raw_monthly:
+            if not isinstance(item, dict):
+                continue
+            norm_key = _normalize_month_key(
+                item.get("month") or item.get("Month") or item.get("period") or ""
+            )
+            num = _to_positive_float(
+                item.get("kwh")
+                if "kwh" in item
+                else item.get("kWh")
+                if "kWh" in item
+                else item.get("units")
+                if "units" in item
+                else item.get("consumption")
+            )
+            if norm_key and num is not None:
+                result[norm_key] = round(num, 2)
+    return result
+
+
+def parse_monthly_dict_with_regex(text: str) -> dict[str, float]:
+    """Extract month -> kWh pairs from text lines."""
+    monthly: dict[str, float] = {}
+    month_pattern = (
+        r"\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+        r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|"
+        r"Dec(?:ember)?)(?:[\s/-]*\d{2,4})?\b"
+    )
+    for line in text.splitlines():
+        cleaned_line = re.sub(r"(?<=\d),(?=\d)", "", line)
+        m_match = re.search(month_pattern, cleaned_line, flags=re.IGNORECASE)
+        if not m_match:
+            continue
+        month_key = _normalize_month_key(m_match.group(0))
+        tail = cleaned_line[m_match.end() :]
+        nums = re.findall(r"\b\d+(?:\.\d+)?\b", tail)
+        if not nums:
+            continue
+        val = _to_positive_float(nums[0])
+        if val is not None and val <= 50000 and month_key:
+            monthly[month_key] = round(val, 2)
+    return monthly
+
+
+def parse_bill_metrics_with_regex(text: str) -> dict:
+    """Try deterministic regex rules for the 3 scalar fields and month-wise consumption."""
     cleaned = re.sub(r"(?<=\d),(?=\d)", "", text)
     data = empty_bill_data()
 
@@ -82,15 +169,6 @@ def parse_bill_metrics_with_regex(text: str) -> dict[str, float | None]:
         [
             r"(?:payable\s+within\s+due\s+date|current\s+bill|total\s+payable|payable\s+amount|bill\s+amount|amount\s+due|invoice\s+total)[:\s=-]*(?:pkr|rs\.?|usd|\$)?\s*(\d+(?:\.\d+)?)",
             r"(?:pkr|rs\.?|usd|\$)\s*(\d+(?:\.\d+)?)\s*(?:payable|due|total)",
-        ],
-        cleaned,
-    )
-
-    data["monthly_consumption"] = _search_float(
-        [
-            r"(?:total\s+)?(?:units\s+consumed|billed\s+units|monthly\s+units|monthly\s+consumption|consumption|energy\s+used)[:\s=-]*(\d+(?:\.\d+)?)",
-            r"(?:total\s+)?(?:monthly\s+)?(?:units|consumption|energy)\s*(?:used|billed)?[:\s-]*(\d+(?:\.\d+)?)\s*(?:kwh|units)?",
-            r"(\d+(?:\.\d+)?)\s*(?:kwh|units)\b",
         ],
         cleaned,
     )
@@ -109,13 +187,26 @@ def parse_bill_metrics_with_regex(text: str) -> dict[str, float | None]:
         cleaned,
     )
 
+    monthly = parse_monthly_dict_with_regex(text)
+    if not monthly:
+        fallback_kwh = _search_float(
+            [
+                r"(?:total\s+)?(?:units\s+consumed|billed\s+units|monthly\s+units|monthly\s+consumption|consumption|energy\s+used)[:\s=-]*(\d+(?:\.\d+)?)",
+                r"(\d+(?:\.\d+)?)\s*(?:kwh|units)\b",
+            ],
+            cleaned,
+        )
+        if fallback_kwh is not None:
+            monthly = {"Current Month": round(fallback_kwh, 2)}
+
+    data["monthly_consumption"] = monthly
     return data
 
 
 def parse_bill_metrics_with_groq(
     text: str, model_name: str = DEFAULT_GROQ_MODEL
-) -> tuple[dict[str, float | None], str | None]:
-    """Fallback using Groq to extract all requested electricity bill metrics as JSON."""
+) -> tuple[dict, str | None]:
+    """Fallback using Groq to extract scalar fields and month-wise monthly_consumption."""
     api_key = get_groq_api_key()
     if not api_key:
         return empty_bill_data(), "missing_key"
@@ -132,49 +223,52 @@ def parse_bill_metrics_with_groq(
                         "Extract electricity bill metrics from the text and return ONLY valid JSON "
                         "with these exact keys: "
                         "latest_bill_amount, monthly_consumption, annual_consumption, average_monthly_consumption. "
-                        "Use numbers only (no currency symbols or units) or null if not present. "
-                        "If peak and off-peak units are separate and no monthly total is given, sum them for monthly_consumption."
+                        "latest_bill_amount, annual_consumption, and average_monthly_consumption must be numbers or null. "
+                        "monthly_consumption MUST be an object mapping month names to kWh numbers, e.g. "
+                        "{\"Jan\": 410.0, \"Feb\": 390.0}. If only one billed month is shown, use its month name "
+                        "or \"Current Month\". If peak and off-peak are separate for a month, sum them."
                     ),
                 },
                 {"role": "user", "content": text[:8000]},
             ],
         )
         raw = (response.choices[0].message.content or "").strip()
-        fenced = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE | re.DOTALL)
+        fenced = re.sub(
+            r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE | re.DOTALL
+        )
         match = re.search(r"\{.*\}", fenced, flags=re.DOTALL)
         if not match:
             return empty_bill_data(), "not_found"
 
         payload = json.loads(match.group(0))
         parsed = {
-            field: _to_positive_float(payload.get(field)) for field in BILL_FIELDS
+            field: _to_positive_float(payload.get(field))
+            for field in SCALAR_BILL_FIELDS
         }
+        parsed["monthly_consumption"] = _normalize_monthly_dict(
+            payload.get("monthly_consumption")
+        )
         return parsed, None
     except Exception as exc:
         return empty_bill_data(), f"error:{exc}"
 
 
-def derive_missing_consumption(metrics: dict[str, float | None]) -> dict[str, float | None]:
-    """Fill blank annual/average/monthly consumption fields without overwriting explicit values."""
-    out = dict(metrics)
-    monthly = out.get("monthly_consumption")
-    annual = out.get("annual_consumption")
-    avg_monthly = out.get("average_monthly_consumption")
+def reconcile_bill_metrics(metrics: dict) -> dict:
+    """Fill missing annual/average fields from monthly_consumption without overwriting explicit reads."""
+    out = {field: metrics.get(field) for field in SCALAR_BILL_FIELDS}
+    monthly = dict(metrics.get("monthly_consumption") or {})
+    vals = [v for v in monthly.values() if _to_positive_float(v) is not None]
 
-    if monthly is None and avg_monthly is not None:
-        monthly = round(avg_monthly, 2)
-        out["monthly_consumption"] = monthly
+    if out["annual_consumption"] is None and vals:
+        if len(vals) >= 12:
+            out["annual_consumption"] = round(sum(vals), 2)
+        elif out["average_monthly_consumption"] is not None:
+            out["annual_consumption"] = round(out["average_monthly_consumption"] * 12, 2)
 
-    if annual is None and monthly is not None:
-        out["annual_consumption"] = round(monthly * 12, 2)
-        annual = out["annual_consumption"]
+    if out["average_monthly_consumption"] is None and vals:
+        out["average_monthly_consumption"] = round(sum(vals) / len(vals), 2)
 
-    if avg_monthly is None:
-        if annual is not None:
-            out["average_monthly_consumption"] = round(annual / 12, 2)
-        elif monthly is not None:
-            out["average_monthly_consumption"] = round(monthly, 2)
-
+    out["monthly_consumption"] = monthly
     return out
 
 
@@ -182,34 +276,43 @@ def extract_bill_metrics_from_pdf(
     uploaded_file,
     use_groq_fallback: bool = True,
     groq_model: str = DEFAULT_GROQ_MODEL,
-) -> tuple[dict[str, float | None], dict[str, str], str]:
+) -> tuple[dict, dict[str, str], str]:
     text = extract_pdf_text(uploaded_file)
     if not text.strip():
         return empty_bill_data(), {}, "no_text"
 
     regex_data = parse_bill_metrics_with_regex(text)
     sources: dict[str, str] = {
-        k: "regex" for k, v in regex_data.items() if v is not None
+        k: "regex" for k in SCALAR_BILL_FIELDS if regex_data.get(k) is not None
     }
-    combined = dict(regex_data)
+    if regex_data["monthly_consumption"]:
+        sources["monthly_consumption"] = "regex"
 
-    missing_fields = [k for k in BILL_FIELDS if combined.get(k) is None]
+    combined = dict(regex_data)
+    missing_scalars = [k for k in SCALAR_BILL_FIELDS if combined.get(k) is None]
+    missing_monthly = not combined.get("monthly_consumption")
     groq_reason = None
 
-    if missing_fields and use_groq_fallback:
+    if (missing_scalars or missing_monthly) and use_groq_fallback:
         groq_data, groq_reason = parse_bill_metrics_with_groq(text, model_name=groq_model)
-        for field in missing_fields:
+        for field in missing_scalars:
             if groq_data.get(field) is not None:
                 combined[field] = groq_data[field]
                 sources[field] = "groq"
+        if missing_monthly and groq_data.get("monthly_consumption"):
+            combined["monthly_consumption"] = groq_data["monthly_consumption"]
+            sources["monthly_consumption"] = "groq"
 
-    before_derive = dict(combined)
-    combined = derive_missing_consumption(combined)
-    for field in BILL_FIELDS:
-        if before_derive.get(field) is None and combined.get(field) is not None:
+    before_scalars = {k: combined.get(k) for k in SCALAR_BILL_FIELDS}
+    combined = reconcile_bill_metrics(combined)
+    for field in SCALAR_BILL_FIELDS:
+        if before_scalars.get(field) is None and combined.get(field) is not None:
             sources[field] = "derived"
 
-    if combined.get("monthly_consumption") is not None:
+    has_data = bool(combined.get("monthly_consumption")) or any(
+        combined.get(k) is not None for k in SCALAR_BILL_FIELDS
+    )
+    if has_data:
         status = "groq" if "groq" in sources.values() else "regex"
         return combined, sources, status
 
@@ -256,9 +359,13 @@ def solar_sizing(monthly_units, roof_area):
     }
 
 
-# Initialize session keys safely
-for field in BILL_FIELDS:
+# Initialize session state safely
+for field in SCALAR_BILL_FIELDS:
     st.session_state.setdefault(field, 0.0)
+st.session_state.setdefault(
+    "monthly_consumption_map",
+    [{"Month": m, "kWh": 0.0} for m in MONTH_NAMES],
+)
 
 # App Interface
 st.title("☀ AI Solar System Sizing")
@@ -273,7 +380,9 @@ with st.sidebar:
     st.subheader("Optional Groq Fallback")
     if get_groq_api_key():
         st.caption("Groq API key detected.")
-    groq_key_input = st.text_input("Groq API Key (if not in env/secrets)", type="password")
+    groq_key_input = st.text_input(
+        "Groq API Key (if not in env/secrets)", type="password"
+    )
     if groq_key_input:
         st.session_state["groq_api_key"] = groq_key_input
     groq_model = st.selectbox(
@@ -286,7 +395,7 @@ with st.sidebar:
 uploaded_pdf = st.file_uploader(
     "Upload Electricity Bill (PDF)",
     type=["pdf"],
-    help="Extracts latest bill amount, monthly/annual/average consumption, and kWh for sizing.",
+    help="Extracts latest_bill_amount, annual_consumption, average_monthly_consumption, and month-wise monthly_consumption.",
 )
 
 if uploaded_pdf is not None:
@@ -303,15 +412,20 @@ if uploaded_pdf is not None:
         )
         st.session_state["bill_sources"] = sources
 
-        for field in BILL_FIELDS:
+        for field in SCALAR_BILL_FIELDS:
             if metrics.get(field) is not None:
                 st.session_state[field] = float(metrics[field])
 
-        detected_count = sum(1 for f in BILL_FIELDS if metrics.get(f) is not None)
+        monthly_dict = metrics.get("monthly_consumption") or {}
+        if monthly_dict:
+            st.session_state["monthly_consumption_map"] = [
+                {"Month": m, "kWh": float(kwh)} for m, kwh in monthly_dict.items()
+            ]
+
         if status in ("regex", "groq"):
             st.session_state["pdf_status_msg"] = (
                 "success",
-                f"Detected {detected_count}/{len(BILL_FIELDS)} bill fields (primary: {status}). Verify before generating.",
+                f"Extracted {len(monthly_dict)} month(s) in monthly_consumption (primary: {status}).",
             )
         elif status == "no_text":
             st.session_state["pdf_status_msg"] = (
@@ -321,7 +435,7 @@ if uploaded_pdf is not None:
         elif status == "missing_key":
             st.session_state["pdf_status_msg"] = (
                 "warning",
-                "Regex missed monthly kWh and no GROQ_API_KEY was found. Add it in Secrets/sidebar or enter values manually.",
+                "Regex missed fields and no GROQ_API_KEY was found. Add it in Secrets/sidebar or enter values manually.",
             )
         elif status.startswith("error:"):
             st.session_state["pdf_status_msg"] = (
@@ -331,7 +445,7 @@ if uploaded_pdf is not None:
         else:
             st.session_state["pdf_status_msg"] = (
                 "warning",
-                "Could not detect monthly kWh automatically. Enter values manually.",
+                "Could not detect bill metrics automatically. Enter values manually.",
             )
 
     with st.expander("Debug Extracted PDF Text"):
@@ -344,37 +458,47 @@ if "pdf_status_msg" in st.session_state:
     else:
         st.warning(msg)
 
-st.subheader("Extracted Bill Metrics")
-col1, col2 = st.columns(2)
-with col1:
+st.subheader("Bill Summary Parameters")
+c1, c2, c3 = st.columns(3)
+with c1:
     latest_bill_amount = st.number_input(
-        "Latest Bill Amount",
+        "latest_bill_amount",
         min_value=0.0,
         key="latest_bill_amount",
     )
-    monthly_consumption = st.number_input(
-        "Monthly Consumption (kWh)",
-        min_value=0.0,
-        key="monthly_consumption",
-    )
-with col2:
+with c2:
     annual_consumption = st.number_input(
-        "Annual Consumption (kWh)",
+        "annual_consumption (kWh)",
         min_value=0.0,
         key="annual_consumption",
     )
+with c3:
     average_monthly_consumption = st.number_input(
-        "Average Monthly Consumption (kWh)",
+        "average_monthly_consumption (kWh)",
         min_value=0.0,
         key="average_monthly_consumption",
     )
 
-if st.session_state.get("bill_sources"):
-    sources = st.session_state["bill_sources"]
-    st.caption(
-        "Field sources — "
-        + ", ".join(f"{k}: {sources.get(k, 'manual')}" for k in BILL_FIELDS)
-    )
+st.subheader("monthly_consumption (By Month)")
+edited_months = st.data_editor(
+    st.session_state["monthly_consumption_map"],
+    num_rows="dynamic",
+    use_container_width=True,
+    key="monthly_consumption_editor",
+)
+st.session_state["monthly_consumption_map"] = edited_months
+
+monthly_consumption_dict: dict[str, float] = {}
+for row in edited_months:
+    if not isinstance(row, dict):
+        continue
+    m_key = _normalize_month_key(row.get("Month", ""))
+    val = _to_positive_float(row.get("kWh"))
+    if m_key and val is not None:
+        monthly_consumption_dict[m_key] = val
+
+if monthly_consumption_dict:
+    st.bar_chart(monthly_consumption_dict)
 
 roof = st.number_input(
     "Available Roof Area (m²)",
@@ -382,9 +506,14 @@ roof = st.number_input(
 )
 
 if st.button("Generate Solar Design"):
-    sizing_units = monthly_consumption or average_monthly_consumption
+    latest_month_kwh = (
+        list(monthly_consumption_dict.values())[-1]
+        if monthly_consumption_dict
+        else 0.0
+    )
+    sizing_units = latest_month_kwh or average_monthly_consumption
     if sizing_units <= 0:
-        st.error("Please enter or upload a valid monthly electricity consumption greater than 0 kWh.")
+        st.error("Please enter or upload month-wise kWh or average_monthly_consumption greater than 0.")
         st.session_state.pop("solar_result", None)
     else:
         st.session_state["solar_result"] = solar_sizing(sizing_units, roof)
