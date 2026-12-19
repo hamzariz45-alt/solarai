@@ -42,7 +42,6 @@ def _normalize_month_key(label: str) -> str:
     for m in MONTH_NAMES:
         if lower.startswith(m.lower()):
             rest = cleaned[len(m) :].strip(" -/")
-            # Keep year if present (e.g. "Jan 2026"), otherwise canonical short month
             year_match = re.search(r"\b(20\d{2})\b", rest)
             return f"{m} {year_match.group(1)}" if year_match else m
     return cleaned.title()
@@ -98,11 +97,41 @@ def _to_positive_float(value) -> float | None:
 
 def _search_float(patterns: list[str], text: str) -> float | None:
     for pattern in patterns:
-        match = re.search(pattern, text, flags=re.IGNORECASE)
+        match = re.search(pattern, text, flags=re.IGNORECASE | re.DOTALL)
         if match:
             val = _to_positive_float(match.group(1))
             if val is not None:
                 return val
+    return None
+
+
+def parse_latest_bill_amount_with_regex(text: str) -> float | None:
+    """Extract payable / latest bill amount across common utility & DISCO layouts."""
+    cleaned = re.sub(r"(?<=\d),(?=\d)", "", text)
+    patterns = [
+        # DISCO / utility due-date payable labels (handles same-line or next-line table values)
+        r"(?:payable\s+within\s+due\s+date|within\s+due\s+date|amount\s+payable\s+within\s+due\s+date|current\s+bill|total\s+payable|payable\s+amount|net\s+payable|bill\s+amount|amount\s+due|invoice\s+total|grand\s+total)[\s:=-]*(?:pkr|rs\.?|rupees|usd|\$)?\s*[\r\n]*\s*(\d+(?:\.\d+)?)",
+        # Currency before figure near bill/payable keywords
+        r"(?:pkr|rs\.?|usd|\$)\s*(\d+(?:\.\d+)?)\s*(?:payable|due|total|bill)",
+        # Reverse table order: amount followed by payable/due label
+        r"\b(\d+(?:\.\d+)?)\s*(?:pkr|rs\.?)?\s*(?:payable\s+within\s+due\s+date|total\s+payable|amount\s+due)",
+    ]
+    amount = _search_float(patterns, cleaned)
+    if amount is not None:
+        return amount
+
+    # Line-by-line scan for lines mentioning payable/bill/due with a realistic currency value
+    for line in cleaned.splitlines():
+        if re.search(r"\b(?:payable|due|bill|invoice|rs\.?|pkr)\b", line, flags=re.IGNORECASE):
+            if re.search(r"\b(?:kwh|units|tariff|meter\s+no|ref\s+no|account)\b", line, flags=re.IGNORECASE) and not re.search(
+                r"\b(?:payable|due|amount)\b", line, flags=re.IGNORECASE
+            ):
+                continue
+            nums = re.findall(r"\b\d+(?:\.\d+)?\b", line)
+            for raw_num in nums:
+                val = _to_positive_float(raw_num)
+                if val is not None and val >= 50:
+                    return val
     return None
 
 
@@ -165,13 +194,7 @@ def parse_bill_metrics_with_regex(text: str) -> dict:
     cleaned = re.sub(r"(?<=\d),(?=\d)", "", text)
     data = empty_bill_data()
 
-    data["latest_bill_amount"] = _search_float(
-        [
-            r"(?:payable\s+within\s+due\s+date|current\s+bill|total\s+payable|payable\s+amount|bill\s+amount|amount\s+due|invoice\s+total)[:\s=-]*(?:pkr|rs\.?|usd|\$)?\s*(\d+(?:\.\d+)?)",
-            r"(?:pkr|rs\.?|usd|\$)\s*(\d+(?:\.\d+)?)\s*(?:payable|due|total)",
-        ],
-        cleaned,
-    )
+    data["latest_bill_amount"] = parse_latest_bill_amount_with_regex(text)
 
     data["annual_consumption"] = _search_float(
         [
@@ -223,13 +246,16 @@ def parse_bill_metrics_with_groq(
                         "Extract electricity bill metrics from the text and return ONLY valid JSON "
                         "with these exact keys: "
                         "latest_bill_amount, monthly_consumption, annual_consumption, average_monthly_consumption. "
-                        "latest_bill_amount, annual_consumption, and average_monthly_consumption must be numbers or null. "
+                        "latest_bill_amount must be the current/latest payable bill total (e.g. Payable Within Due Date, "
+                        "Amount Payable, Current Bill, PKR/Rs. amount), NOT arrears-only if a total payable exists; "
+                        "return a number without currency symbols or null. "
+                        "annual_consumption and average_monthly_consumption must be numbers or null. "
                         "monthly_consumption MUST be an object mapping month names to kWh numbers, e.g. "
                         "{\"Jan\": 410.0, \"Feb\": 390.0}. If only one billed month is shown, use its month name "
                         "or \"Current Month\". If peak and off-peak are separate for a month, sum them."
                     ),
                 },
-                {"role": "user", "content": text[:8000]},
+                {"role": "user", "content": text[:12000]},
             ],
         )
         raw = (response.choices[0].message.content or "").strip()
@@ -302,6 +328,13 @@ def extract_bill_metrics_from_pdf(
         if missing_monthly and groq_data.get("monthly_consumption"):
             combined["monthly_consumption"] = groq_data["monthly_consumption"]
             sources["monthly_consumption"] = "groq"
+
+    # Secondary regex pass specifically for latest_bill_amount if still missing
+    if combined.get("latest_bill_amount") is None:
+        retry_amount = parse_latest_bill_amount_with_regex(text)
+        if retry_amount is not None:
+            combined["latest_bill_amount"] = retry_amount
+            sources["latest_bill_amount"] = "regex_retry"
 
     before_scalars = {k: combined.get(k) for k in SCALAR_BILL_FIELDS}
     combined = reconcile_bill_metrics(combined)
@@ -496,9 +529,6 @@ for row in edited_months:
     val = _to_positive_float(row.get("kWh"))
     if m_key and val is not None:
         monthly_consumption_dict[m_key] = val
-
-if monthly_consumption_dict:
-    st.bar_chart(monthly_consumption_dict)
 
 roof = st.number_input(
     "Available Roof Area (m²)",
