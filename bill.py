@@ -9,6 +9,7 @@ from pypdf import PdfReader
 from groq import Groq
 
 REQUIREMENTS_FILE = Path("requirements.txt")
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
 
 
 def extract_pdf_text(uploaded_file) -> str:
@@ -35,7 +36,9 @@ def parse_units_with_regex(text: str) -> float | None:
     return None
 
 
-def parse_units_with_groq(text: str) -> tuple[float | None, str | None]:
+def parse_units_with_groq(
+    text: str, model_name: str = DEFAULT_GROQ_MODEL
+) -> tuple[float | None, str | None]:
     """Fallback using Groq when bill formatting defeats regex."""
     api_key = (
         os.getenv("GROQ_API_KEY")
@@ -48,7 +51,7 @@ def parse_units_with_groq(text: str) -> tuple[float | None, str | None]:
     try:
         client = Groq(api_key=api_key)
         response = client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
+            model=model_name,
             temperature=0,
             messages=[
                 {
@@ -74,7 +77,9 @@ def parse_units_with_groq(text: str) -> tuple[float | None, str | None]:
 
 
 def extract_monthly_units_from_pdf(
-    uploaded_file, use_groq_fallback: bool = True
+    uploaded_file,
+    use_groq_fallback: bool = True,
+    groq_model: str = DEFAULT_GROQ_MODEL,
 ) -> tuple[float | None, str]:
     text = extract_pdf_text(uploaded_file)
     if not text.strip():
@@ -85,7 +90,7 @@ def extract_monthly_units_from_pdf(
         return regex_units, "regex"
 
     if use_groq_fallback:
-        groq_units, reason = parse_units_with_groq(text)
+        groq_units, reason = parse_units_with_groq(text, model_name=groq_model)
         if groq_units is not None:
             return groq_units, "groq"
         if reason:
@@ -142,9 +147,16 @@ with st.sidebar:
         st.caption("Expected `requirements.txt` in repo root")
 
     st.subheader("Optional Groq Fallback")
-    groq_key_input = st.text_input("Groq API Key (if not in env/secrets)", type="password")
+    groq_key_input = st.text_input(
+        "Groq API Key (if not in env/secrets)", type="password"
+    )
     if groq_key_input:
         st.session_state["groq_api_key"] = groq_key_input
+    groq_model = st.selectbox(
+        "Groq Model",
+        options=["openai/gpt-oss-120b", "openai/gpt-oss-20b"],
+        index=0,
+    )
     use_groq = st.checkbox("Use Groq if regex misses kWh", value=True)
 
 uploaded_pdf = st.file_uploader(
@@ -154,14 +166,16 @@ uploaded_pdf = st.file_uploader(
 )
 
 if uploaded_pdf is not None:
-    pdf_key = f"{uploaded_pdf.name}:{uploaded_pdf.size}:{use_groq}"
+    pdf_key = f"{uploaded_pdf.name}:{uploaded_pdf.size}:{use_groq}:{groq_model}"
     if st.session_state.get("last_pdf_key") != pdf_key:
         extracted_text = extract_pdf_text(uploaded_pdf)
         st.session_state["last_pdf_text"] = extracted_text
         st.session_state["last_pdf_key"] = pdf_key
 
         extracted_units, source = extract_monthly_units_from_pdf(
-            uploaded_pdf, use_groq_fallback=use_groq
+            uploaded_pdf,
+            use_groq_fallback=use_groq,
+            groq_model=groq_model,
         )
         if extracted_units is not None:
             st.session_state["monthly_units"] = float(extracted_units)
