@@ -42,6 +42,13 @@ def _normalize_month_key(label: str) -> str:
     cleaned = re.sub(r"\s+", " ", str(label or "").strip())
     if not cleaned:
         return ""
+    m_yr = re.match(r"^([A-Za-z]{3})[-/\s]*(\d{2,4})$", cleaned)
+    if m_yr:
+        mon_raw, yr_raw = m_yr.group(1).title(), m_yr.group(2)
+        for m in MONTH_NAMES:
+            if mon_raw.lower().startswith(m.lower()):
+                yr = f"20{yr_raw}" if len(yr_raw) == 2 else yr_raw
+                return f"{m}-{yr[-2:]}"
     lower = cleaned.lower()
     for m in MONTH_NAMES:
         if lower.startswith(m.lower()):
@@ -83,6 +90,29 @@ def extract_pdf_text(uploaded_file) -> str:
     return "\n".join((page.extract_text() or "") for page in reader.pages)
 
 
+def render_pdf_first_page_to_jpeg(uploaded_file, scale: float = 2.0) -> bytes | None:
+    """Render page 1 of a PDF to JPEG bytes for vision fallback (if pypdfium2 is installed)."""
+    try:
+        import pypdfium2 as pdfium
+    except ImportError:
+        return None
+
+    try:
+        uploaded_file.seek(0)
+        pdf_bytes = uploaded_file.read()
+        doc = pdfium.PdfDocument(pdf_bytes)
+        if len(doc) == 0:
+            return None
+        page = doc[0]
+        bitmap = page.render(scale=scale)
+        pil_img = bitmap.to_pil().convert("RGB")
+        buf = io.BytesIO()
+        pil_img.save(buf, format="JPEG", quality=90)
+        return buf.getvalue()
+    except Exception:
+        return None
+
+
 def _to_positive_float(value) -> float | None:
     if value is None or isinstance(value, bool):
         return None
@@ -110,29 +140,46 @@ def _search_float(patterns: list[str], text: str) -> float | None:
 
 
 def parse_latest_bill_amount_with_regex(text: str) -> float | None:
-    """Extract payable / latest bill amount across common utility & DISCO layouts."""
+    """Extract current/due-date payable bill amount, prioritizing KE & DISCO labels."""
     cleaned = re.sub(r"(?<=\d),(?=\d)", "", text)
-    patterns = [
-        r"(?:payable\s+within\s+due\s+date|within\s+due\s+date|amount\s+payable\s+within\s+due\s+date|current\s+bill|total\s+payable|payable\s+amount|net\s+payable|bill\s+amount|amount\s+due|invoice\s+total|grand\s+total)[\s:=-]*(?:pkr|rs\.?|rupees|usd|\$)?\s*[\r\n]*\s*(\d+(?:\.\d+)?)",
-        r"(?:pkr|rs\.?|usd|\$)\s*(\d+(?:\.\d+)?)\s*(?:payable|due|total|bill)",
-        r"\b(\d+(?:\.\d+)?)\s*(?:pkr|rs\.?)?\s*(?:payable\s+within\s+due\s+date|total\s+payable|amount\s+due)",
+    priority_patterns = [
+        r"amount\s+payable\s+within\s+due\s+date[\s:=-]*(?:rs\.?|pkr)?\s*(\d+(?:\.\d+)?)",
+        r"current\s+bill\s+amount[\s:=-]*(?:rs\.?|pkr)?\s*(\d+(?:\.\d+)?)",
+        r"electricity\s+charges\s+for\s+current\s+month[\s:=-]*(?:rs\.?|pkr)?\s*(\d+(?:\.\d+)?)",
+        r"payable\s+within\s+due\s+date[\s:=-]*(?:rs\.?|pkr)?\s*(\d+(?:\.\d+)?)",
+        r"(?:total\s+payable|payable\s+amount|net\s+payable|amount\s+due)[\s:=-]*(?:rs\.?|pkr)?\s*(\d+(?:\.\d+)?)",
     ]
-    amount = _search_float(patterns, cleaned)
-    if amount is not None:
-        return amount
+    val = _search_float(priority_patterns, cleaned)
+    if val is not None:
+        return round(val, 2)
 
-    for line in cleaned.splitlines():
-        if re.search(r"\b(?:payable|due|bill|invoice|rs\.?|pkr)\b", line, flags=re.IGNORECASE):
-            if re.search(r"\b(?:kwh|units|tariff|meter\s+no|ref\s+no|account)\b", line, flags=re.IGNORECASE) and not re.search(
-                r"\b(?:payable|due|amount)\b", line, flags=re.IGNORECASE
-            ):
-                continue
-            nums = re.findall(r"\b\d+(?:\.\d+)?\b", line)
-            for raw_num in nums:
-                val = _to_positive_float(raw_num)
-                if val is not None and val >= 50:
-                    return val
+    m = re.search(r"\b\d+\s*units?\s*=\s*rs\.?\s*(\d+(?:\.\d+)?)", cleaned, flags=re.I)
+    if m:
+        parsed = _to_positive_float(m.group(1))
+        if parsed is not None:
+            return round(parsed, 2)
     return None
+
+
+def parse_current_month_kwh_with_regex(text: str) -> dict[str, float]:
+    """Extract current billing month and kWh units (e.g., KE 'Bill Month: Dec-26' + '135 units')."""
+    cleaned = re.sub(r"(?<=\d),(?=\d)", "", text)
+    month_match = re.search(
+        r"bill\s+month\s*[:=-]?\s*([A-Za-z]{3}[-/\s]*\d{2,4})", cleaned, flags=re.I
+    )
+    label = _normalize_month_key(month_match.group(1)) if month_match else "Current Month"
+
+    for pat in (
+        r"current\s+month[^\n\r]*?(\d+(?:\.\d+)?)\s*units?",
+        r"units\s*\(kwh\)\s*[\r\n]+\s*(\d+(?:\.\d+)?)",
+        r"(?:units\s+consumed|billed\s+units|monthly\s+units)[\s:=-]*(\d+(?:\.\d+)?)",
+    ):
+        m = re.search(pat, cleaned, flags=re.I)
+        if m:
+            val = _to_positive_float(m.group(1))
+            if val is not None and val <= 50000:
+                return {label: round(val, 2)}
+    return {}
 
 
 def _normalize_monthly_dict(raw_monthly) -> dict[str, float]:
@@ -188,42 +235,19 @@ def _bill_extraction_prompt() -> str:
     return (
         "Extract electricity bill metrics and return ONLY valid JSON with these exact keys: "
         "latest_bill_amount, monthly_consumption, annual_consumption, average_monthly_consumption. "
-        "latest_bill_amount must be the current/latest payable bill total (e.g. Payable Within Due Date, "
-        "Amount Payable, Current Bill, PKR/Rs. amount), NOT arrears-only if a total payable exists; "
+        "latest_bill_amount must be the Amount Payable within Due Date / Current Bill total "
+        "(NOT late-payment surcharge totals, NOT security deposit, NOT fixed charges, NOT past payment history); "
         "return a number without currency symbols or null. "
-        "annual_consumption and average_monthly_consumption must be numbers or null. "
-        "monthly_consumption MUST be an object mapping month names to kWh numbers, e.g. "
-        "{\"Jan\": 410.0, \"Feb\": 390.0}. If only one billed month is shown, use its month name "
-        "or \"Current Month\". If peak and off-peak are separate for a month, sum them."
+        "annual_consumption and average_monthly_consumption must be explicitly printed numbers or null "
+        "(do NOT guess or multiply a single month by 12). "
+        "monthly_consumption MUST be an object mapping month labels to kWh units consumed "
+        "(NOT PKR billed amounts), e.g. {\"Dec-26\": 135.0}. If a 12/13-month usage chart is visible, "
+        "read each bar's kWh value into monthly_consumption."
     )
-
-
-def parse_monthly_dict_with_regex(text: str) -> dict[str, float]:
-    """Extract month -> kWh pairs from text lines."""
-    monthly: dict[str, float] = {}
-    month_pattern = (
-        r"\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
-        r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|"
-        r"Dec(?:ember)?)(?:[\s/-]*\d{2,4})?\b"
-    )
-    for line in text.splitlines():
-        cleaned_line = re.sub(r"(?<=\d),(?=\d)", "", line)
-        m_match = re.search(month_pattern, cleaned_line, flags=re.IGNORECASE)
-        if not m_match:
-            continue
-        month_key = _normalize_month_key(m_match.group(0))
-        tail = cleaned_line[m_match.end() :]
-        nums = re.findall(r"\b\d+(?:\.\d+)?\b", tail)
-        if not nums:
-            continue
-        val = _to_positive_float(nums[0])
-        if val is not None and val <= 50000 and month_key:
-            monthly[month_key] = round(val, 2)
-    return monthly
 
 
 def parse_bill_metrics_with_regex(text: str) -> dict:
-    """Try deterministic regex rules for the 3 scalar fields and month-wise consumption."""
+    """Deterministic regex extraction for KE/DISCO bills."""
     cleaned = re.sub(r"(?<=\d),(?=\d)", "", text)
     data = empty_bill_data()
 
@@ -243,19 +267,7 @@ def parse_bill_metrics_with_regex(text: str) -> dict:
         cleaned,
     )
 
-    monthly = parse_monthly_dict_with_regex(text)
-    if not monthly:
-        fallback_kwh = _search_float(
-            [
-                r"(?:total\s+)?(?:units\s+consumed|billed\s+units|monthly\s+units|monthly\s+consumption|consumption|energy\s+used)[:\s=-]*(\d+(?:\.\d+)?)",
-                r"(\d+(?:\.\d+)?)\s*(?:kwh|units)\b",
-            ],
-            cleaned,
-        )
-        if fallback_kwh is not None:
-            monthly = {"Current Month": round(fallback_kwh, 2)}
-
-    data["monthly_consumption"] = monthly
+    data["monthly_consumption"] = parse_current_month_kwh_with_regex(text)
     return data
 
 
@@ -282,21 +294,16 @@ def parse_bill_metrics_with_groq(
         return empty_bill_data(), f"error:{exc}"
 
 
-def parse_bill_metrics_from_image_with_groq(
-    uploaded_file, vision_model: str = DEFAULT_GROQ_VISION_MODEL
-) -> tuple[dict, dict[str, str], str]:
-    """Extract bill metrics directly from a JPG/JPEG/PNG bill image using Groq Vision."""
+def parse_bill_metrics_from_image_bytes_with_groq(
+    jpeg_bytes: bytes, vision_model: str = DEFAULT_GROQ_VISION_MODEL
+) -> tuple[dict, str | None]:
+    """Extract bill metrics from JPEG bytes using Groq Vision."""
     api_key = get_groq_api_key()
     if not api_key:
-        return empty_bill_data(), {}, "missing_key"
+        return empty_bill_data(), "missing_key"
 
     try:
-        uploaded_file.seek(0)
-        image = Image.open(uploaded_file).convert("RGB")
-        buffer = io.BytesIO()
-        image.save(buffer, format="JPEG", quality=92)
-        b64_image = base64.b64encode(buffer.getvalue()).decode("utf-8")
-
+        b64_image = base64.b64encode(jpeg_bytes).decode("utf-8")
         client = Groq(api_key=api_key)
         response = client.chat.completions.create(
             model=vision_model,
@@ -314,7 +321,27 @@ def parse_bill_metrics_from_image_with_groq(
                 }
             ],
         )
-        parsed, reason = _parse_json_bill_payload(response.choices[0].message.content or "")
+        return _parse_json_bill_payload(response.choices[0].message.content or "")
+    except Exception as exc:
+        return empty_bill_data(), f"error:{exc}"
+
+
+def parse_bill_metrics_from_image_with_groq(
+    uploaded_file, vision_model: str = DEFAULT_GROQ_VISION_MODEL
+) -> tuple[dict, dict[str, str], str]:
+    """Extract bill metrics directly from a JPG/JPEG/PNG bill image using Groq Vision."""
+    api_key = get_groq_api_key()
+    if not api_key:
+        return empty_bill_data(), {}, "missing_key"
+
+    try:
+        uploaded_file.seek(0)
+        image = Image.open(uploaded_file).convert("RGB")
+        buffer = io.BytesIO()
+        image.save(buffer, format="JPEG", quality=92)
+        parsed, reason = parse_bill_metrics_from_image_bytes_with_groq(
+            buffer.getvalue(), vision_model=vision_model
+        )
         if reason:
             return parsed, {}, reason
 
@@ -324,12 +351,7 @@ def parse_bill_metrics_from_image_with_groq(
         if parsed["monthly_consumption"]:
             sources["monthly_consumption"] = "groq_vision"
 
-        before_scalars = {k: parsed.get(k) for k in SCALAR_BILL_FIELDS}
         combined = reconcile_bill_metrics(parsed)
-        for field in SCALAR_BILL_FIELDS:
-            if before_scalars.get(field) is None and combined.get(field) is not None:
-                sources[field] = "derived"
-
         has_data = bool(combined.get("monthly_consumption")) or any(
             combined.get(k) is not None for k in SCALAR_BILL_FIELDS
         )
@@ -339,18 +361,15 @@ def parse_bill_metrics_from_image_with_groq(
 
 
 def reconcile_bill_metrics(metrics: dict) -> dict:
-    """Fill missing annual/average fields from monthly_consumption without overwriting explicit reads."""
+    """Fill missing annual/average fields only when >= 2/12 months exist (no 1-month * 12 inflation)."""
     out = {field: metrics.get(field) for field in SCALAR_BILL_FIELDS}
     monthly = dict(metrics.get("monthly_consumption") or {})
     vals = [v for v in monthly.values() if _to_positive_float(v) is not None]
 
-    if out["annual_consumption"] is None and vals:
-        if len(vals) >= 12:
-            out["annual_consumption"] = round(sum(vals), 2)
-        elif out["average_monthly_consumption"] is not None:
-            out["annual_consumption"] = round(out["average_monthly_consumption"] * 12, 2)
+    if out["annual_consumption"] is None and len(vals) >= 12:
+        out["annual_consumption"] = round(sum(vals), 2)
 
-    if out["average_monthly_consumption"] is None and vals:
+    if out["average_monthly_consumption"] is None and len(vals) >= 2:
         out["average_monthly_consumption"] = round(sum(vals) / len(vals), 2)
 
     out["monthly_consumption"] = monthly
@@ -361,12 +380,10 @@ def extract_bill_metrics_from_pdf(
     uploaded_file,
     use_groq_fallback: bool = True,
     groq_model: str = DEFAULT_GROQ_MODEL,
+    vision_model: str = DEFAULT_GROQ_VISION_MODEL,
 ) -> tuple[dict, dict[str, str], str]:
     text = extract_pdf_text(uploaded_file)
-    if not text.strip():
-        return empty_bill_data(), {}, "no_text"
-
-    regex_data = parse_bill_metrics_with_regex(text)
+    regex_data = parse_bill_metrics_with_regex(text) if text.strip() else empty_bill_data()
     sources: dict[str, str] = {
         k: "regex" for k in SCALAR_BILL_FIELDS if regex_data.get(k) is not None
     }
@@ -378,21 +395,41 @@ def extract_bill_metrics_from_pdf(
     missing_monthly = not combined.get("monthly_consumption")
     groq_reason = None
 
-    if (missing_scalars or missing_monthly) and use_groq_fallback:
+    if text.strip() and (missing_scalars or missing_monthly) and use_groq_fallback:
         groq_data, groq_reason = parse_bill_metrics_with_groq(text, model_name=groq_model)
         for field in missing_scalars:
             if groq_data.get(field) is not None:
                 combined[field] = groq_data[field]
                 sources[field] = "groq"
-        if missing_monthly and groq_data.get("monthly_consumption"):
+        if len(groq_data.get("monthly_consumption") or {}) > len(
+            combined.get("monthly_consumption") or {}
+        ):
             combined["monthly_consumption"] = groq_data["monthly_consumption"]
             sources["monthly_consumption"] = "groq"
 
-    if combined.get("latest_bill_amount") is None:
-        retry_amount = parse_latest_bill_amount_with_regex(text)
-        if retry_amount is not None:
-            combined["latest_bill_amount"] = retry_amount
-            sources["latest_bill_amount"] = "regex_retry"
+    # Vision fallback on page 1 when PDF has no text or < 12 months (e.g., KE usage chart)
+    if use_groq_fallback and (
+        not text.strip()
+        or combined.get("latest_bill_amount") is None
+        or len(combined.get("monthly_consumption") or {}) < 12
+    ):
+        page_jpeg = render_pdf_first_page_to_jpeg(uploaded_file)
+        if page_jpeg:
+            vis_data, vis_reason = parse_bill_metrics_from_image_bytes_with_groq(
+                page_jpeg, vision_model=vision_model
+            )
+            if not vis_reason:
+                for field in SCALAR_BILL_FIELDS:
+                    if combined.get(field) is None and vis_data.get(field) is not None:
+                        combined[field] = vis_data[field]
+                        sources[field] = "groq_vision"
+                if len(vis_data.get("monthly_consumption") or {}) > len(
+                    combined.get("monthly_consumption") or {}
+                ):
+                    combined["monthly_consumption"] = vis_data["monthly_consumption"]
+                    sources["monthly_consumption"] = "groq_vision"
+            elif not text.strip() and groq_reason is None:
+                groq_reason = vis_reason
 
     before_scalars = {k: combined.get(k) for k in SCALAR_BILL_FIELDS}
     combined = reconcile_bill_metrics(combined)
@@ -404,12 +441,20 @@ def extract_bill_metrics_from_pdf(
         combined.get(k) is not None for k in SCALAR_BILL_FIELDS
     )
     if has_data:
-        status = "groq" if "groq" in sources.values() else "regex"
+        if "groq_vision" in sources.values():
+            status = "groq_vision"
+        elif "groq" in sources.values():
+            status = "groq"
+        else:
+            status = "regex"
         return combined, sources, status
 
+    if not text.strip() and groq_reason:
+        return combined, sources, groq_reason
+    if not text.strip():
+        return combined, sources, "no_text"
     if groq_reason:
         return combined, sources, groq_reason
-
     return combined, sources, "not_found"
 
 
@@ -482,7 +527,7 @@ with st.sidebar:
         index=0,
     )
     vision_model = st.selectbox(
-        "Groq Vision Model (for JPG/PNG)",
+        "Groq Vision Model (for JPG/PNG/Charts)",
         options=["meta-llama/llama-4-scout-17b-16e-instruct"],
         index=0,
     )
@@ -514,6 +559,7 @@ if uploaded_file is not None:
                 uploaded_file,
                 use_groq_fallback=use_groq,
                 groq_model=groq_model,
+                vision_model=vision_model,
             )
 
         st.session_state["bill_sources"] = sources
