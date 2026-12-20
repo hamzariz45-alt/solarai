@@ -14,7 +14,7 @@ from groq import Groq
 
 REQUIREMENTS_FILE = Path("requirements.txt")
 DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
-DEFAULT_GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"
+DEFAULT_GROQ_VISION_MODEL = "qwen/qwen3.8-27b"
 
 SCALAR_BILL_FIELDS = (
     "latest_bill_amount",
@@ -90,7 +90,7 @@ def extract_pdf_text(uploaded_file) -> str:
     return "\n".join((page.extract_text() or "") for page in reader.pages)
 
 
-def render_pdf_first_page_to_jpeg(uploaded_file, scale: float = 2.0) -> bytes | None:
+def render_pdf_first_page_to_jpeg(uploaded_file, scale: float = 1.8) -> bytes | None:
     """Render page 1 of a PDF to JPEG bytes for vision fallback (if pypdfium2 is installed)."""
     try:
         import pypdfium2 as pdfium
@@ -107,7 +107,7 @@ def render_pdf_first_page_to_jpeg(uploaded_file, scale: float = 2.0) -> bytes | 
         bitmap = page.render(scale=scale)
         pil_img = bitmap.to_pil().convert("RGB")
         buf = io.BytesIO()
-        pil_img.save(buf, format="JPEG", quality=90)
+        pil_img.save(buf, format="JPEG", quality=88)
         return buf.getvalue()
     except Exception:
         return None
@@ -338,7 +338,7 @@ def parse_bill_metrics_from_image_with_groq(
         uploaded_file.seek(0)
         image = Image.open(uploaded_file).convert("RGB")
         buffer = io.BytesIO()
-        image.save(buffer, format="JPEG", quality=92)
+        image.save(buffer, format="JPEG", quality=90)
         parsed, reason = parse_bill_metrics_from_image_bytes_with_groq(
             buffer.getvalue(), vision_model=vision_model
         )
@@ -361,7 +361,7 @@ def parse_bill_metrics_from_image_with_groq(
 
 
 def reconcile_bill_metrics(metrics: dict) -> dict:
-    """Fill missing annual/average fields only when >= 2/12 months exist (no 1-month * 12 inflation)."""
+    """Fill missing annual/average fields only when >= 2/12 months exist."""
     out = {field: metrics.get(field) for field in SCALAR_BILL_FIELDS}
     monthly = dict(metrics.get("monthly_consumption") or {})
     vals = [v for v in monthly.values() if _to_positive_float(v) is not None]
@@ -393,10 +393,12 @@ def extract_bill_metrics_from_pdf(
     combined = dict(regex_data)
     missing_scalars = [k for k in SCALAR_BILL_FIELDS if combined.get(k) is None]
     missing_monthly = not combined.get("monthly_consumption")
-    groq_reason = None
+    last_error = None
 
     if text.strip() and (missing_scalars or missing_monthly) and use_groq_fallback:
         groq_data, groq_reason = parse_bill_metrics_with_groq(text, model_name=groq_model)
+        if groq_reason and groq_reason.startswith("error:"):
+            last_error = groq_reason
         for field in missing_scalars:
             if groq_data.get(field) is not None:
                 combined[field] = groq_data[field]
@@ -407,7 +409,6 @@ def extract_bill_metrics_from_pdf(
             combined["monthly_consumption"] = groq_data["monthly_consumption"]
             sources["monthly_consumption"] = "groq"
 
-    # Vision fallback on page 1 when PDF has no text or < 12 months (e.g., KE usage chart)
     if use_groq_fallback and (
         not text.strip()
         or combined.get("latest_bill_amount") is None
@@ -418,7 +419,9 @@ def extract_bill_metrics_from_pdf(
             vis_data, vis_reason = parse_bill_metrics_from_image_bytes_with_groq(
                 page_jpeg, vision_model=vision_model
             )
-            if not vis_reason:
+            if vis_reason and vis_reason.startswith("error:"):
+                last_error = vis_reason
+            elif not vis_reason:
                 for field in SCALAR_BILL_FIELDS:
                     if combined.get(field) is None and vis_data.get(field) is not None:
                         combined[field] = vis_data[field]
@@ -428,8 +431,6 @@ def extract_bill_metrics_from_pdf(
                 ):
                     combined["monthly_consumption"] = vis_data["monthly_consumption"]
                     sources["monthly_consumption"] = "groq_vision"
-            elif not text.strip() and groq_reason is None:
-                groq_reason = vis_reason
 
     before_scalars = {k: combined.get(k) for k in SCALAR_BILL_FIELDS}
     combined = reconcile_bill_metrics(combined)
@@ -449,12 +450,10 @@ def extract_bill_metrics_from_pdf(
             status = "regex"
         return combined, sources, status
 
-    if not text.strip() and groq_reason:
-        return combined, sources, groq_reason
+    if last_error:
+        return combined, sources, last_error
     if not text.strip():
         return combined, sources, "no_text"
-    if groq_reason:
-        return combined, sources, groq_reason
     return combined, sources, "not_found"
 
 
@@ -528,7 +527,7 @@ with st.sidebar:
     )
     vision_model = st.selectbox(
         "Groq Vision Model (for JPG/PNG/Charts)",
-        options=["meta-llama/llama-4-scout-17b-16e-instruct"],
+        options=["qwen/qwen3.8-27b"],
         index=0,
     )
     use_groq = st.checkbox("Use Groq if regex misses fields", value=True)
